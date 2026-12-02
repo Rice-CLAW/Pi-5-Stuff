@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show live wrist predictions and optionally drive one bench motor."""
+"""Show live wrist predictions and optionally drive two bench motors together."""
 import argparse
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -21,21 +21,24 @@ MAX_SAMPLE_AGE = 0.5
 WINDOW_BATCHES = WINDOW // BATCH_SIZE
 HOP_BATCHES = HOP // BATCH_SIZE
 MOTOR_DIRECTION = {"wrist_flexion": "forward", "wrist_extension": "backward"}
-MOTOR_DUTY_CYCLE = 90 / 255
+MOTOR_DUTY_CYCLE = 0.15
+MIN_MOTOR_CONFIDENCE = 0.80
 REVERSAL_DELAY = 0.2
 
 
 class WristMotor:
-    def __init__(self, standby_pin, ain1, ain2, pwm):
+    def __init__(self, standby_pin, ain1, ain2, pwm, bin1=None, bin2=None, pwm_b=None):
         self.standby_pin = standby_pin
         self.ain1 = ain1
         self.ain2 = ain2
         self.pwm = pwm
+        self.bin1 = bin1
+        self.bin2 = bin2
+        self.pwm_b = pwm_b
         self.active = None
         self.last_direction = None
         self.stopped_at = 0
         self.candidate = None
-        self.deadline = 0
 
     @property
     def state(self):
@@ -44,15 +47,12 @@ class WristMotor:
     def standby(self):
         self.standby_pin.off()
         self.pwm.value = 0
+        if self.pwm_b is not None:
+            self.pwm_b.value = 0
         if self.active is not None:
             self.stopped_at = time.monotonic()
             self.active = None
         self.candidate = None
-        self.deadline = 0
-
-    def check_freshness(self):
-        if self.deadline and time.monotonic() >= self.deadline:
-            self.standby()
 
     def update(self, label, received_at):
         direction = MOTOR_DIRECTION.get(label)
@@ -63,7 +63,6 @@ class WristMotor:
 
         if self.active is not None and direction != self.active:
             self.standby()
-        self.deadline = deadline
         if direction == self.active:
             return
 
@@ -77,6 +76,10 @@ class WristMotor:
 
         self.ain1.value = direction == "forward"
         self.ain2.value = direction == "backward"
+        if self.pwm_b is not None:
+            self.bin1.value = direction == "forward"
+            self.bin2.value = direction == "backward"
+            self.pwm_b.value = MOTOR_DUTY_CYCLE
         self.pwm.value = MOTOR_DUTY_CYCLE
         if time.monotonic() >= deadline:
             self.standby()
@@ -97,8 +100,11 @@ def open_motor():
         DigitalOutputDevice(23, initial_value=False) as ain1,
         DigitalOutputDevice(24, initial_value=False) as ain2,
         PWMOutputDevice(18, initial_value=0, frequency=500) as pwm,
+        DigitalOutputDevice(16, initial_value=False) as bin1,
+        DigitalOutputDevice(20, initial_value=False) as bin2,
+        PWMOutputDevice(12, initial_value=0, frequency=500) as pwm_b,
     ):
-        motor = WristMotor(standby_pin, ain1, ain2, pwm)
+        motor = WristMotor(standby_pin, ain1, ain2, pwm, bin1, bin2, pwm_b)
         try:
             yield motor
         finally:
@@ -178,19 +184,18 @@ def predict(model, command, drive_motor=False):
         motor_context = open_motor() if drive_motor else nullcontext()
         with Stream(command) as stream, motor_context as motor:
             if motor is not None:
-                print("Motor enabled for this session. Initial state: standby.", flush=True)
+                print("Both motors enabled for this session. Initial state: standby.", flush=True)
             batch = stream.next_batch(time.monotonic() + 75)
             if batch is None:
                 raise RuntimeError("No decoded EMG arrived in 75 seconds. Check the band connection.")
             while True:
-                if motor is not None:
-                    motor.check_freshness()
                 if batch is None or time.monotonic() - batch.received_at > MAX_SAMPLE_AGE:
                     windows.reset()
                     if motor is not None:
-                        motor.standby()
+                        motor.candidate = None
                     if not stale:
-                        display("Waiting for fresh EMG…", terminal)
+                        motor_status = f"  Holding motor state: {motor.state}" if motor is not None else ""
+                        display(f"Waiting for fresh EMG…{motor_status}", terminal)
                         stale = True
                 else:
                     stale = False
@@ -215,7 +220,10 @@ def predict(model, command, drive_motor=False):
                                 label = str(model.classes_[best])
                                 motor_status = ""
                                 if motor is not None:
-                                    motor.update(label, batch.received_at)
+                                    if scores[best] > MIN_MOTOR_CONFIDENCE:
+                                        motor.update(label, batch.received_at)
+                                    else:
+                                        motor.standby()
                                     motor_status = f"  Motor: {motor.state}"
                                 display(f"{label.replace('_', ' '):<18}  RF score {scores[best]:.0%}  "
                                         f"({count}/{WINDOW_BATCHES} batches){motor_status}", terminal)
@@ -223,8 +231,6 @@ def predict(model, command, drive_motor=False):
                         windows.reset()
                         motor.standby()
                 deadline = time.monotonic() + MAX_SAMPLE_AGE
-                if motor is not None and motor.deadline:
-                    deadline = min(deadline, motor.deadline)
                 batch = stream.next_batch(deadline)
     finally:
         if terminal:
@@ -236,7 +242,7 @@ def main():
     parser.add_argument("--address", required=True, help="band's bonded Bluetooth MAC")
     parser.add_argument("--model", type=Path, required=True, help="recording folder or wrist_rf.joblib")
     parser.add_argument("--kinesis", type=Path, default=Path(".venv/bin/kinesis-linux"))
-    parser.add_argument("--motor", action="store_true", help="drive TB6612FNG channel A on the bench")
+    parser.add_argument("--motor", action="store_true", help="drive TB6612FNG channels A and B together on the bench")
     args = parser.parse_args()
     if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.address):
         parser.error("--address must be a Bluetooth MAC such as AA:BB:CC:DD:EE:FF")
