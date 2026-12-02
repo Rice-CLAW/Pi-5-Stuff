@@ -15,7 +15,7 @@ Shut down the Pi, turn off the bench supply output, and disconnect the Uno from 
 | --- | --- |
 | Pi USB-C power supply | Pi 5 USB-C power port |
 | Pi 3.3 V, physical pin 1 | `VCC` on both driver boards |
-| Pi GND, physical pin 6 | Common ground shared with both driver `GND` pins and the bench supply black terminal |
+| Pi GND, physical pins 6 for Board 1 and 39 for Board 2  | Common ground shared with both driver `GND` pins and the bench supply black terminal |
 | WANPTEK red positive terminal, set to 12.0 V | `VM` on both driver boards |
 | Motor 1's two leads | Board 1 `AO1` and `AO2` |
 | Motor 2's two leads | Board 1 `BO1` and `BO2` |
@@ -36,9 +36,10 @@ For a one-motor test, wire only Board 1 and Motor 1. Leave unused motor outputs 
 | Motor 3 direction 1 | Board 2 `AIN1` | 19 | 35 |
 | Motor 3 direction 2 | Board 2 `AIN2` | 26 | 37 |
 | Motor 3 PWM | Board 2 `PWMA` | 13 | 33 |
-| Shared standby | `STBY` on both boards | 25 | 22 |
+| Standby | Board 1 `STBY` | 25 | 22 |
+| Standby | Board 2 `STBY` | 6 | 31 |
 
-Both boards enter standby when GPIO25 is low. Each motor has its own direction and software PWM outputs. If the physical direction is opposite to what you want, turn off motor power and swap that motor's two leads.
+Both boards enter standby when their GPIO is low. Each motor has its own direction and software PWM outputs. If the physical direction is opposite to what you want, turn off motor power and swap that motor's two leads.
 
 ## Run the test
 
