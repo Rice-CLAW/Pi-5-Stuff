@@ -2,7 +2,8 @@
 
 Use a Raspberry Pi 5 to drive one to three DORHEA N20 12 V, 30 RPM brushed DC gearmotors through TB6612FNG breakout boards. Start with one motor on Board 1, channel A. Add the other two channels after the first test passes. The three-motor layout uses two breakout boards and ten GPIOs.
 
-![Raspberry Pi 5 physical header with CLAW motor connections highlighted](assets/pi5-motor-pinout.svg)
+![Raspberry Pi 5 physical header with CLAW motor connections highlighted]<img width="2064" height="1185" alt="image" src="https://github.com/user-attachments/assets/3d4210a7-2746-4a53-a25f-fb31f153cc73" />
+
 
 The diagram shows the physical header as viewed from above, with pin 1 at the upper left. Follow the numbers on the header. Python uses **BCM GPIO numbers**. For example, GPIO18 is physical pin 12. See the [official Raspberry Pi header reference](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#gpio).
 
