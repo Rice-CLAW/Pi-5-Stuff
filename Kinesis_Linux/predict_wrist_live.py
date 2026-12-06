@@ -7,6 +7,7 @@ import re
 import sys
 import time
 
+from wrist_models import FEATURES, MODELS
 import joblib
 import numpy as np
 
@@ -22,26 +23,39 @@ HOP_BATCHES = HOP // BATCH_SIZE
 
 def load_model(path):
     if path.is_dir():
-        path = path / "wrist_rf.joblib"
+        candidates = [path / n for n in ("wrist_rf.joblib", "wrist_model.joblib") if (path / n).is_file()]
+        if len(candidates) != 1:
+            raise ValueError(f"Expected one wrist model in {path}")
+        path = candidates[0]
     artifact = joblib.load(path)
+    if not isinstance(artifact, dict):
+        raise ValueError("Invalid wrist model bundle")
+    features = artifact.get("feature_set", "base")
+    name = artifact.get("model_name", "rf")
+    if features not in FEATURES or name not in MODELS:
+        raise ValueError("Unknown wrist model or feature set")
     expected = {
         "sample_rate": SAMPLE_RATE, "channels": CHANNELS,
         "window_samples": WINDOW, "hop_samples": HOP,
         "min_batches_per_window": MIN_BATCHES, "batch_samples": BATCH_SIZE,
-        "feature_names_per_channel": FEATURE_NAMES,
+        "feature_names_per_channel": FEATURES[features],
     }
     if not isinstance(artifact, dict) or any(artifact.get(k) != v for k, v in expected.items()):
         raise ValueError("Model metadata does not match this version of train_wrist_rf.py.")
     model = artifact["model"]
-    if set(model.classes_) != set(LABELS) or model.n_features_in_ != CHANNELS * len(FEATURE_NAMES):
+    if set(model.classes_) != set(LABELS) or model.n_features_in_ != CHANNELS * len(FEATURES[features]):
         raise ValueError("Expected an eight-channel model for rest, wrist flexion, and wrist extension.")
     # Single-window inference does not benefit from dispatching a second job.
-    model.n_jobs = 1
+    if name == "rf":
+        model.n_jobs = 1
+    model.wrist_features = features
+    print(f"Using {name} with {features} features")
     return model, path
 
 
 class RollingWindows:
-    def __init__(self):
+    def __init__(self, features="base"):
+        self.features = features
         self.batches = deque()
         self.next_end = None
 
@@ -70,7 +84,7 @@ class RollingWindows:
 
         sequences = np.asarray([seq for seq, _ in observed])
         samples = np.concatenate([block for _, block in observed], axis=0)
-        return window_features(samples, sequences), len(observed)
+        return window_features(samples, sequences, self.features), len(observed)
 
 
 def display(message, terminal):
@@ -82,7 +96,7 @@ def display(message, terminal):
 
 def predict(model, command):
     terminal = sys.stdout.isatty()
-    windows = RollingWindows()
+    windows = RollingWindows(model.wrist_features)
     stale = False
     print("Waiting for raw EMG. Press Ctrl+C to stop.", flush=True)
     try:

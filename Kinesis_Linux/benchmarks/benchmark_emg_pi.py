@@ -14,24 +14,22 @@ from time import perf_counter, sleep, monotonic
 from zipfile import ZipFile
 
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+from functools import partial
+from shutil import copyfile
 from sklearn.metrics import confusion_matrix
 
 KINESIS_DIR = Path(__file__).resolve().parents[1]
+
+sys.path.insert(0, str(KINESIS_DIR))
+from wrist_models import MODELS, FEATURES, fit_model, extract_window
 
 LABELS = ("rest", "wrist_flexion", "wrist_extension")
 CAPTURE = 1.0
 SEED = 42
 
 
-def fit(trials):
-    model = RandomForestClassifier(
-        n_estimators=250, min_samples_leaf=2, class_weight="balanced_subsample",
-        random_state=SEED, n_jobs=1,
-    )
-    model.fit(np.concatenate([rows for _, rows in trials]),
-              np.repeat([label for label, _ in trials], [len(rows) for _, rows in trials]))
-    return model
+def fit(trials, model_name="rf"):
+    return fit_model(trials, model_name, SEED)
 
 
 def score_trial(model, label, rows, capture_s, started, unit, *, feature_s=None):
@@ -64,7 +62,7 @@ def uci_trials(archive, name):
             yield {1: LABELS[0], 3: LABELS[1], 4: LABELS[2]}[code], segment
 
 
-def uci_features(segment):
+def uci_features(segment, feature_set="base"):
     # Use timestamps to delimit one second from the labeled bout onset.
     timestamps = segment[:, 0] - segment[0, 0]
     rows = []
@@ -73,18 +71,13 @@ def uci_features(segment):
     for start in range(0, 751, 125):
         left, right = np.searchsorted(timestamps, [start, start + 250])
         values = segment[left:right, 1:9]
-        if len(values) < 2:
+        if len(values) < (2 if feature_set == "base" else 5):
             continue
-        centered = values - values.mean(axis=0)
-        rows.append(np.column_stack((
-            np.abs(centered).mean(axis=0),
-            np.sqrt(np.square(centered).mean(axis=0)),
-            np.abs(np.diff(centered, axis=0)).sum(axis=0),
-        )).ravel())
+        rows.append(extract_window(values, feature_set, 1e-5))
     return rows
 
 
-def offline(path, timing, results):
+def offline(path, timing, results, model_name="rf", feature_set="base"):
     with ZipFile(path) as archive:
         groups = {}
         for name in sorted(archive.namelist()):
@@ -103,13 +96,13 @@ def offline(path, timing, results):
             train_raw = list(uci_trials(archive, files[0]))
             test_raw = list(uci_trials(archive, files[1]))
             start = perf_counter()
-            train = [(label, rows) for label, segment in train_raw if (rows := uci_features(segment))]
+            train = [(label, rows) for label, segment in train_raw if (rows := uci_features(segment, feature_set))]
             feature_s = perf_counter() - start
             if {label for label, _ in train} != set(LABELS) or {label for label, _ in test_raw} != set(LABELS):
                 skipped.append(unit)
                 continue
             start = perf_counter()
-            model = fit(train)
+            model = fit(train, model_name)
             fit_s = perf_counter() - start
             capture_s = len(train_raw) * CAPTURE
             timing.append(dict(unit=unit, training_trials=len(train_raw),
@@ -118,7 +111,7 @@ def offline(path, timing, results):
                                ready_s=capture_s + feature_s + fit_s))
             for trial, (label, segment) in enumerate(test_raw, 1):
                 start = perf_counter()
-                rows = uci_features(segment)
+                rows = uci_features(segment, feature_set)
                 row = score_trial(model, label, rows, CAPTURE, start, unit)
                 row["trial"] = trial
                 results.append(row)
@@ -204,7 +197,7 @@ def write_csv(path, rows):
             writer.writerows(rows)
 
 
-def summarize(out, timing, results, skipped, mode):
+def summarize(out, timing, results, skipped, mode, labels=LABELS):
     write_csv(out / "training_times.csv", timing)
     write_csv(out / "test_trials.csv", results)
     if not results:
@@ -219,18 +212,18 @@ def summarize(out, timing, results, skipped, mode):
     grouped = []
     for unit in [*units, "pooled"]:
         selected = results if unit == "pooled" else [r for r in results if r["unit"] == unit]
-        for label in (*LABELS, "overall"):
+        for label in (*labels, "overall"):
             trials = selected if label == "overall" else [r for r in selected if r["actual"] == label]
             if trials:
                 correct = sum(r["correct"] for r in trials)
                 grouped.append(dict(unit=unit, gesture=label, correct=correct,
                                     trials=len(trials), accuracy=correct / len(trials)))
     write_csv(out / "accuracy_by_gesture.csv", grouped)
-    classes = (*LABELS, "no_decision")
+    classes = (*labels, "no_decision")
     matrix = confusion_matrix([r["actual"] for r in results], [r["predicted"] for r in results], labels=classes)
     write_csv(out / "confusion_matrix.csv", [
         {"actual": label, **dict(zip(classes, row.tolist()))}
-        for label, row in zip(LABELS, matrix)
+        for label, row in zip(labels, matrix)
     ])
     accuracy = sum(r["correct"] for r in results) / len(results)
     latencies = [r["classification_s"] for r in results]
@@ -266,6 +259,81 @@ def summarize(out, timing, results, skipped, mode):
     print(json.dumps(report, indent=2))
 
 
+def replay(folder, timing, results, model_name, feature_set):
+    from train_wrist_rf import feature_matrix
+    with (folder / "live_captures.csv").open() as handle:
+        captures = list(csv.DictReader(handle))
+    train = []
+    collection = extraction = 0.0
+    model = None
+    for capture in captures:
+        with np.load(folder / capture["file"]) as data:
+            samples, sequences = data["samples"], data["sequences"]
+        elapsed = float(capture["capture_s"])
+        start = perf_counter()
+        rows = feature_matrix(samples, sequences, feature_set)
+        feature_s = perf_counter() - start
+        if capture["phase"] == "Train":
+            if model is not None or not len(rows):
+                raise ValueError("Invalid training capture in replay")
+            train.append((capture["label"], rows))
+            collection += elapsed
+            extraction += feature_s
+            continue
+        if capture["phase"] != "Test":
+            raise ValueError("Unknown capture phase")
+        if model is None:
+            if {label for label, _ in train} != set(LABELS):
+                raise ValueError("Missing training gesture")
+            start = perf_counter()
+            model = fit(train, model_name)
+            fit_s = perf_counter() - start
+            timing.append(dict(unit="live", training_trials=len(train), capture_s=collection,
+                               feature_s=extraction, fit_s=fit_s, training_s=collection + extraction,
+                               ready_s=collection + extraction + fit_s))
+        row = score_trial(model, capture["label"], rows, elapsed, None, "live", feature_s=feature_s)
+        row.update(trial=int(capture["index"]), raw_file=capture["file"])
+        results.append(row)
+
+
+def matrix(args, out):
+    comparison = []
+    for model_name in MODELS:
+        for feature_set in FEATURES:
+            folder = out / f"{model_name}_{feature_set}"
+            folder.mkdir()
+            timing, results = [], []
+            if args.mode == "mused":
+                from benchmark_mused_pi import run
+                run(args.mused_zip, folder, partial(fit, model_name=model_name),
+                    score_trial, summarize, feature_set)
+            else:
+                skipped = []
+                if args.mode == "offline":
+                    skipped = offline(args.uci_zip, timing, results, model_name, feature_set)
+                else:
+                    source = args.recording if args.mode == "replay" else out
+                    replay(source, timing, results, model_name, feature_set)
+                if not results:
+                    raise ValueError("No eligible test trials")
+                summarize(folder, timing, results, skipped, args.mode)
+            for path in sorted(folder.rglob("summary.json")):
+                if args.mode in ("offline", "mused") and (model_name, feature_set) == ("rf", "base"):
+                    legacy = out / path.parent.relative_to(folder)
+                    legacy.mkdir(exist_ok=True)
+                    for report in [path, *path.parent.glob("*.csv")]:
+                        copyfile(report, legacy / report.name)
+                summary = json.loads(path.read_text())
+                row = dict(model=model_name, features=feature_set, split=summary["mode"])
+                for key in ("correct", "trials", "accuracy", "max_training_s", "classification_max_s"):
+                    row[key] = summary[key]
+                with (path.parent / "timing_summary.csv").open() as handle:
+                    for stage in csv.DictReader(handle):
+                        row[stage["stage"] + "_median_s"] = stage["median_s"]
+                comparison.append(row)
+            write_csv(out / "model_feature_comparison.csv", comparison)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=Path.home() / "wrist_emg_runs")
@@ -280,6 +348,8 @@ def main():
     band.add_argument("--settle", type=float, default=1)
     band.add_argument("--seed", type=int, default=SEED)
     band.add_argument("--test-reps", type=int, default=10)
+    saved = sub.add_parser("replay")
+    saved.add_argument("recording", type=Path)
     args = parser.parse_args()
     if args.mode == "live" and (args.test_reps <= 0 or not np.isfinite(args.settle) or args.settle < 0):
         parser.error("Use positive test repetitions and a finite, nonnegative settle time.")
@@ -297,24 +367,20 @@ def main():
         metadata.update(train_reps_per_gesture=4, test_reps_per_gesture=args.test_reps,
                         order_seed=args.seed, settling_s=args.settle)
     elif args.mode == "mused":
-        metadata.update(assumed_label_key={0: "wrist_flexion", 1: "wrist_extension", 5: "rest"},
+        from benchmark_mused_pi import CODES
+        metadata.update(labels=list(CODES), label_basis="numeric workbook IDs",
                         assumed_sample_rate_hz=200)
+    if args.mode == "replay":
+        metadata["capture_basis"] = "recorded collection and newly measured processing"
+    metadata["models"] = MODELS
+    metadata["feature_sets"] = list(FEATURES)
     metadata_path = out / "run_metadata.json"
     metadata_path.write_text(json.dumps(metadata, indent=2))
-    timing, results, skipped = [], [], []
-    if args.mode == "mused":
-        from benchmark_mused_pi import run
-        run(args.mused_zip, out, fit, score_trial, summarize)
-        metadata["status"] = "complete"
-        metadata_path.write_text(json.dumps(metadata, indent=2))
-        return
-    if args.mode == "offline":
-        skipped = offline(args.uci_zip, timing, results)
-    else:
+    if args.mode == "live":
+        timing, results = [], []
         live(args, out, timing, results)
-    summarize(out, timing, results, skipped, args.mode)
-    if not results:
-        raise SystemExit("No eligible test trials.")
+        summarize(out, timing, results, [], "live")
+    matrix(args, out)
     metadata["status"] = "complete"
     metadata_path.write_text(json.dumps(metadata, indent=2))
 

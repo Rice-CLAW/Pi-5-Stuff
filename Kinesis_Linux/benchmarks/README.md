@@ -37,8 +37,8 @@ Install openpyxl in the Pi virtual environment if needed for MUSED-I.
 
 UCI trains separately per participant/date on series 1 and tests on series 2.
 MUSED-I exports healthy within-recording, Participant 1 same-day, and Participant 1
-cross-day results in separate directories. MUSED-I uses the assumed gesture mapping
-and nominal 200 Hz used in the current slides. UCI and MUSED-I collection time is
+cross-day results in separate directories. MUSED-I reports workbook label IDs 0, 1 and 5 and uses a nominal 200 Hz sample rate.
+Interpret its accuracy as discrimination among these three IDs. UCI and MUSED-I collection time is
 reconstructed from the selected segment duration. Only processing is newly measured
 on the Pi in these offline modes.
 
@@ -50,7 +50,7 @@ Send the complete run folders printed by the scripts, or all CSVs plus
 
 | File | Slide data |
 |---|---|
-| `accuracy_by_gesture.csv` | Rest, flexion, extension and overall scores by participant/day and pooled |
+| `accuracy_by_gesture.csv` | Class and overall scores by participant/day and pooled (MUSED-I uses numeric label IDs) |
 | `accuracy_by_session.csv` | Overall scores by participant/day |
 | `training_times.csv` | Capture, feature extraction, model fitting, and time to model readiness |
 | `test_trials.csv` | Trial labels, predictions, and separated timing stages |

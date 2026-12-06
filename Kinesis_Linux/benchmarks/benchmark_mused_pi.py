@@ -7,7 +7,7 @@ from zipfile import ZipFile
 import numpy as np
 from openpyxl import load_workbook
 
-GESTURES = {0: "wrist_flexion", 1: "wrist_extension", 5: "rest"}
+CODES = (0, 1, 5)  # Retain the three-class benchmark subset without interpreting its labels.
 RATE = 200  # Nominal assumption. No timestamps in these workbooks.
 
 
@@ -26,11 +26,11 @@ def load_blocks(archive, suffix):
             continue
         blocks = {}
         for code, group in groupby(data, key=lambda row: row[end]):
-            if code in GESTURES:
+            if code in CODES:
                 if code in blocks:
                     raise ValueError(f"Multiple contiguous blocks for {names[end - 8]} code {code}")
                 blocks[code] = np.array([row[end - 8:end] for row in group], dtype=float)
-        if set(blocks) != set(GESTURES) or any(
+        if set(blocks) != set(CODES) or any(
             len(block) < 10 * RATE or not np.isfinite(block[:10 * RATE]).all()
             for block in blocks.values()
         ):
@@ -39,25 +39,21 @@ def load_blocks(archive, suffix):
     return units
 
 
-def features(values):
+def features(values, feature_set="base"):
+    from wrist_models import extract_window
     rows = []
     for start in range(0, RATE - 50 + 1, 25):
         window = values[start:start + 50]
-        center = window - window.mean(axis=0)
-        rows.append(np.column_stack((
-            np.abs(center).mean(axis=0),
-            np.sqrt(np.square(center).mean(axis=0)),
-            np.abs(np.diff(center, axis=0)).sum(axis=0),
-        )).ravel())
+        rows.append(extract_window(window, feature_set, 1.0))
     return rows
 
 
 def segments(blocks, first, stop):
-    return [(GESTURES[code], values[i * RATE:(i + 1) * RATE])
+    return [(str(code), values[i * RATE:(i + 1) * RATE])
             for code, values in blocks.items() for i in range(first, stop)]
 
 
-def run(path, out, fit, score_trial, summarize):
+def run(path, out, fit, score_trial, summarize, feature_set="base"):
     with ZipFile(path) as archive:
         healthy = load_blocks(archive, "Healthy Subjects Data/6_DOF.xlsx")
         stroke = load_blocks(archive, "patient_1/6_DOF.xlsx")
@@ -79,7 +75,7 @@ def run(path, out, fit, score_trial, summarize):
             else:
                 training = segments(blocks, 0, 4)
             start = perf_counter()
-            rows = [(label, features(values)) for label, values in training]
+            rows = [(label, features(values, feature_set)) for label, values in training]
             feature_s = perf_counter() - start
             start = perf_counter()
             model = fit(rows)
@@ -90,7 +86,7 @@ def run(path, out, fit, score_trial, summarize):
                                ready_s=capture_s + feature_s + fit_s))
             for trial, (label, values) in enumerate(segments(blocks, 6, 10), 1):
                 start = perf_counter()
-                row = score_trial(model, label, features(values), 1.0, start, unit)
+                row = score_trial(model, label, features(values, feature_set), 1.0, start, unit)
                 row["trial"] = trial
                 results.append(row)
-        summarize(report_dir, timing, results, [], name)
+        summarize(report_dir, timing, results, [], name, labels=tuple(map(str, CODES)))

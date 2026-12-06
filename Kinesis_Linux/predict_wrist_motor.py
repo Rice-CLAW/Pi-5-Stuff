@@ -9,7 +9,7 @@ import signal
 import sys
 import time
 
-import joblib
+from predict_wrist_live import RollingWindows, load_model
 import numpy as np
 
 from train_wrist_rf import (
@@ -21,9 +21,9 @@ MAX_SAMPLE_AGE = 0.5
 WINDOW_BATCHES = WINDOW // BATCH_SIZE
 HOP_BATCHES = HOP // BATCH_SIZE
 MOTOR_DIRECTION = {"wrist_flexion": "forward", "wrist_extension": "backward"}
-MOTOR_DUTY_CYCLE = 0.15
+MOTOR_DUTY_CYCLE = 1
 MIN_MOTOR_CONFIDENCE = 0.80
-REVERSAL_DELAY = 0.2
+REVERSAL_DELAY = 0
 
 
 class WristMotor:
@@ -115,59 +115,6 @@ def stop_on_sigterm(_signum, _frame):
     raise KeyboardInterrupt
 
 
-def load_model(path):
-    if path.is_dir():
-        path = path / "wrist_rf.joblib"
-    artifact = joblib.load(path)
-    expected = {
-        "sample_rate": SAMPLE_RATE, "channels": CHANNELS,
-        "window_samples": WINDOW, "hop_samples": HOP,
-        "min_batches_per_window": MIN_BATCHES, "batch_samples": BATCH_SIZE,
-        "feature_names_per_channel": FEATURE_NAMES,
-    }
-    if not isinstance(artifact, dict) or any(artifact.get(k) != v for k, v in expected.items()):
-        raise ValueError("Model metadata does not match this version of train_wrist_rf.py.")
-    model = artifact["model"]
-    if set(model.classes_) != set(LABELS) or model.n_features_in_ != CHANNELS * len(FEATURE_NAMES):
-        raise ValueError("Expected an eight-channel model for rest, wrist flexion, and wrist extension.")
-    # Single-window inference does not benefit from dispatching a second job.
-    model.n_jobs = 1
-    return model, path
-
-
-class RollingWindows:
-    def __init__(self):
-        self.batches = deque()
-        self.next_end = None
-
-    def reset(self):
-        self.batches.clear()
-        self.next_end = None
-
-    def push(self, sequence, samples):
-        if self.batches and sequence <= self.batches[-1][0]:
-            return None
-        if self.next_end is None:
-            self.next_end = sequence + WINDOW_BATCHES - 1
-        self.batches.append((sequence, samples))
-        if sequence < self.next_end:
-            return None
-
-        # If packets went missing, advance to the newest window that has ended.
-        end = self.next_end + (sequence - self.next_end) // HOP_BATCHES * HOP_BATCHES
-        self.next_end = end + HOP_BATCHES
-        start = end - WINDOW_BATCHES + 1
-        while self.batches[0][0] < start:
-            self.batches.popleft()
-        observed = [(seq, block) for seq, block in self.batches if seq <= end]
-        if len(observed) < MIN_BATCHES:
-            return None, len(observed)
-
-        sequences = np.asarray([seq for seq, _ in observed])
-        samples = np.concatenate([block for _, block in observed], axis=0)
-        return window_features(samples, sequences), len(observed)
-
-
 def display(message, terminal):
     if terminal:
         print("\r" + message.ljust(96), end="", flush=True)
@@ -177,7 +124,7 @@ def display(message, terminal):
 
 def predict(model, command, drive_motor=False):
     terminal = sys.stdout.isatty()
-    windows = RollingWindows()
+    windows = RollingWindows(model.wrist_features)
     stale = False
     print("Waiting for raw EMG. Press Ctrl+C to stop.", flush=True)
     try:

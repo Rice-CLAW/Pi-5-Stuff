@@ -16,7 +16,7 @@ import time
 import joblib
 import numpy as np
 import sklearn
-from sklearn.ensemble import RandomForestClassifier
+from wrist_models import MODELS, FEATURES, fit_model, extract_window
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, confusion_matrix
 
 LABELS = ("rest", "wrist_flexion", "wrist_extension")
@@ -110,22 +110,15 @@ class Stream:
         self.process.stdout.close()
 
 
-def window_features(window, sequences):
-    """Compute features on observed samples and skip differences across gaps."""
-    signal = np.asarray(window, dtype=np.float64)
-    signal = signal - signal.mean(axis=0)
-    mav = np.abs(signal).mean(axis=0)
-    rms = np.sqrt(np.square(signal).mean(axis=0))
-    adjacent = np.ones(len(signal) - 1, dtype=bool)
+def window_features(window, sequences, features="base"):
+    adjacent = np.ones(len(window) - 1, dtype=bool)
     adjacent[BATCH_SIZE - 1::BATCH_SIZE] = np.diff(sequences) == 1
-    # Normalize to the nominal window length so missing packets do not lower WL.
-    wl = np.abs(np.diff(signal, axis=0)[adjacent]).mean(axis=0) * (WINDOW - 1)
-    return np.column_stack((mav, rms, wl)).ravel()
+    return extract_window(window, features, 1.0, adjacent, WINDOW)
 
 
-def feature_matrix(samples, sequences):
+def feature_matrix(samples, sequences, features="base"):
     if not len(sequences):
-        return np.empty((0, CHANNELS * len(FEATURE_NAMES)))
+        return np.empty((0, CHANNELS * len(FEATURES[features])))
     window_batches = WINDOW // BATCH_SIZE
     hop_batches = HOP // BATCH_SIZE
     rows = []
@@ -140,9 +133,9 @@ def feature_matrix(samples, sequences):
         left, right = np.searchsorted(sequences, (start, end))
         if right - left >= MIN_BATCHES:
             rows.append(window_features(
-                samples[left * BATCH_SIZE:right * BATCH_SIZE], sequences[left:right],
+                samples[left * BATCH_SIZE:right * BATCH_SIZE], sequences[left:right], features,
             ))
-    return np.asarray(rows).reshape(-1, CHANNELS * len(FEATURE_NAMES))
+    return np.asarray(rows).reshape(-1, CHANNELS * len(FEATURES[features]))
 
 
 def capture(stream, seconds):
@@ -194,7 +187,7 @@ def collect(args, directory):
                     print("Get into position now.", flush=True)
                     time.sleep(args.settle)
                     samples, sequences, times = capture(stream, args.seconds)
-                    features = feature_matrix(samples, sequences)
+                    features = feature_matrix(samples, sequences, args.features)
                     received = len(sequences)
                     missing = int(sequences[-1] - sequences[0] + 1 - received) if received else 0
                     print(f"Received {received} batches, {missing} missing within the capture, "
@@ -215,16 +208,10 @@ def collect(args, directory):
     return repetitions
 
 
-def fit(repetitions, directory, seed):
+def fit(repetitions, directory, seed, model_name="rf", features="base"):
     train = [(label, rows) for label, _, split, rows in repetitions if split == "train"]
     test = [(label, rep, rows) for label, rep, split, rows in repetitions if split == "test"]
-    x_train = np.concatenate([rows for _, rows in train])
-    y_train = np.concatenate([np.repeat(label, len(rows)) for label, rows in train])
-    model = RandomForestClassifier(
-        n_estimators=250, min_samples_leaf=2, class_weight="balanced_subsample",
-        random_state=seed, n_jobs=2,
-    )
-    model.fit(x_train, y_train)
+    model = fit_model(train, model_name, seed, jobs=2)
 
     true_windows, predicted_windows, trials = [], [], []
     print("\nHeld-out repetitions")
@@ -240,10 +227,10 @@ def fit(repetitions, directory, seed):
     trial_true = [trial["label"] for trial in trials]
     trial_predicted = [trial["predicted"] for trial in trials]
     report = {
-        "labels": LABELS,
+        "labels": LABELS, "model_name": model_name, "feature_set": features,
         "train_repetitions": len(train),
         "test_repetitions": len(test),
-        "train_windows": len(x_train),
+        "train_windows": sum(len(rows) for _, rows in train),
         "test_windows": len(true_windows),
         "window_accuracy": accuracy_score(true_windows, predicted_windows),
         "window_balanced_accuracy": balanced_accuracy_score(true_windows, predicted_windows),
@@ -253,13 +240,13 @@ def fit(repetitions, directory, seed):
         "held_out_repetitions": trials,
     }
     joblib.dump({
-        "model": model, "labels": LABELS, "sample_rate": SAMPLE_RATE,
+        "model_name": model_name, "feature_set": features, "model": model, "labels": LABELS, "sample_rate": SAMPLE_RATE,
         "channels": CHANNELS, "window_samples": WINDOW, "hop_samples": HOP,
         "min_batches_per_window": MIN_BATCHES, "batch_samples": BATCH_SIZE,
-        "feature_names_per_channel": FEATURE_NAMES,
+        "feature_names_per_channel": FEATURES[features],
         "preprocessing": "subtract per-channel observed mean; waveform length uses adjacent sample pairs only",
         "scikit_learn_version": sklearn.__version__,
-    }, directory / "wrist_rf.joblib")
+    }, directory / ("wrist_rf.joblib" if model_name == "rf" else "wrist_model.joblib"))
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     correct = sum(t["label"] == t["predicted"] for t in trials)
     print(f"\nHeld-out repetition accuracy: {correct}/{len(trials)}")
@@ -276,6 +263,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=3, help="seconds recorded per repetition")
     parser.add_argument("--settle", type=float, default=1.5, help="seconds to get into position")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--model", choices=MODELS, default="rf")
+    parser.add_argument("--features", choices=FEATURES, default="base")
     args = parser.parse_args()
     if not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.address):
         parser.error("--address must be a Bluetooth MAC such as AA:BB:CC:DD:EE:FF")
@@ -288,9 +277,9 @@ def main():
     if not args.kinesis.is_file():
         parser.error(f"Kinesis executable not found: {args.kinesis}")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = Path(tempfile.mkdtemp(prefix="wrist-rf-", dir=args.output))
+    directory = Path(tempfile.mkdtemp(prefix=f"wrist-{args.model}-", dir=args.output))
     try:
-        fit(collect(args, directory), directory, args.seed)
+        fit(collect(args, directory), directory, args.seed, args.model, args.features)
     except (KeyboardInterrupt, EOFError):
         print(f"\nStopped. Completed recordings are in {directory}.")
         raise SystemExit(130) from None
