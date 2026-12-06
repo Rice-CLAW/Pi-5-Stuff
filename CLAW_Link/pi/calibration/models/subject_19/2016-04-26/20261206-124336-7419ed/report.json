@@ -1,0 +1,24 @@
+{
+  "dataset": "gestures",
+  "session": "subject_19/2016-04-26",
+  "train_recording": "2_raw_data_12-11_26.04.16",
+  "test_recordings": [
+    "1_raw_data_12-10_26.04.16"
+  ],
+  "features": "hudgins",
+  "window": 250,
+  "step": 125,
+  "threshold": 1e-05,
+  "seed": 1979135396,
+  "labels": [
+    "Hand at rest",
+    "Fist",
+    "Wrist flexion",
+    "Wrist extension",
+    "Radial deviation",
+    "Ulnar deviation"
+  ],
+  "test_accuracy": 0.8670886075949367,
+  "train_windows": 151,
+  "test_windows": 158
+}
