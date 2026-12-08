@@ -17,44 +17,69 @@ STATUS = '802b1002-6a92-4a6f-9b2b-769c88951a01'
 DATA = '802b1003-6a92-4a6f-9b2b-769c88951a01'
 
 
-async def supervise(args, snapshot):
+async def supervise(args, snapshot, commands):
     command = [str(args.worker_python), '-u', str(args.worker), '--address', args.address,
-               '--model', str(args.model), '--kinesis', str(args.kinesis)]
+               '--output-dir', str(args.output_dir), '--kinesis', str(args.kinesis),
+               '--classifier', args.classifier, '--features', args.features,
+               '--seconds', str(args.seconds), '--settle', str(args.settle), '--seed', str(args.seed)]
+    if args.four_class:
+        command.append('--four-class')
     while True:
         process = None
-        snapshot.accept({'event': 'waiting'})
+        tasks = []
+        snapshot.online = False
+        snapshot.reset()
+        snapshot.state['four_class'] = args.four_class
+        while not commands.empty():
+            commands.get_nowait()
         try:
-            logging.info('Starting Meta inference worker')
+            logging.info('Starting phone-guided Meta calibration worker')
             process = await asyncio.create_subprocess_exec(
-                *command, cwd=str(args.worker.parent), stdout=asyncio.subprocess.PIPE,
-                limit=65536)
-            while True:
-                line = await process.stdout.readline()
-                if not line:
-                    break
-                try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeDecodeError):
-                    logging.debug('Worker: %s', line.decode(errors='replace').strip())
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                snapshot.accept(event)
-                if event.get('event') == 'error':
-                    logging.error('Meta worker: %s', event.get('message'))
-            await process.wait()
-            raise RuntimeError(f'Worker exited with code {process.returncode}')
+                *command, cwd=str(args.worker.parent), stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, limit=65536)
+
+            async def read_events():
+                while True:
+                    line = await process.stdout.readline()
+                    if not line:
+                        raise RuntimeError('Meta worker exited')
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        logging.debug('Worker: %s', line.decode(errors='replace').strip())
+                        continue
+                    if isinstance(event, dict):
+                        snapshot.accept(event)
+                        if event.get('event') == 'state':
+                            snapshot.online = True
+                        if event.get('event') == 'error':
+                            logging.error('Meta worker: %s', event.get('message'))
+
+            async def write_commands():
+                while True:
+                    request = await commands.get()
+                    process.stdin.write((json.dumps(request) + '\n').encode())
+                    await process.stdin.drain()
+
+            tasks = [asyncio.create_task(read_events()), asyncio.create_task(write_commands())]
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
         except asyncio.CancelledError:
             raise
         except Exception:
             snapshot.accept({'event': 'error'})
-            logging.exception('Meta stream stopped; retrying in 5 seconds')
+            logging.exception('Meta worker stopped; retrying in 5 seconds. Restart calibration after reconnect.')
         finally:
+            snapshot.online = False
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             if process is not None and process.returncode is None:
                 process.terminate()
                 try:
-                    await asyncio.wait_for(process.wait(), 10)
-                except asyncio.TimeoutError:
+                    await asyncio.wait_for(process.wait(), 15)
+                except asyncio.TimeoutExpired:
                     process.kill()
                     await process.wait()
         await asyncio.sleep(5)
@@ -90,6 +115,8 @@ async def run(args):
             raise DBusError('org.bluez.Error.Rejected', 'Passkey entry is not supported')
 
     snapshot = Snapshot(args.threshold)
+    snapshot.online = False
+    commands = asyncio.Queue(maxsize=32)
     server = BlessServer(name='CLAW-Pi', loop=asyncio.get_running_loop())
     manager = None
     agent_path = '/org/claw/meta/agent'
@@ -113,14 +140,18 @@ async def run(args):
             return bytearray(snapshot.status() if characteristic.uuid.lower() == STATUS else snapshot.telemetry())
 
         def write(characteristic, value, **kwargs):
-            logging.warning('This inference endpoint is read-only; received command ignored')
+            request = snapshot.command(bytes(value))
+            if request and snapshot.online and not commands.full():
+                commands.put_nowait(request)
+            else:
+                logging.warning('Phone command unavailable, invalid or queue full')
 
         server.read_request_func = read
         server.write_request_func = write
         await server.start()
         started = True
-        logging.info('CLAW-Pi advertising; live Meta prediction protocol v2')
-        worker_task = asyncio.create_task(supervise(args, snapshot))
+        logging.info('CLAW-Pi advertising; phone calibration + live prediction protocol v3')
+        worker_task = asyncio.create_task(supervise(args, snapshot, commands))
         await worker_task
     finally:
         if worker_task:
@@ -141,7 +172,13 @@ def main():
     kinesis_dir = repo / 'Kinesis_Linux'
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--address', required=True, help='Enrolled Meta band Bluetooth address')
-    parser.add_argument('--model', type=Path, required=True, help='Existing wrist or Timothy run directory/joblib')
+    parser.add_argument('--output-dir', type=Path, default=Path.home() / 'wrist_emg_runs')
+    parser.add_argument('--classifier', choices=['rf', 'lda', 'svm', 'cnn'], default='rf')
+    parser.add_argument('--features', choices=['base', 'hudgins', 'tdar'], default='base')
+    parser.add_argument('--four-class', action='store_true', help='Rest 1, Rest 2, extension, flexion')
+    parser.add_argument('--seconds', type=float, default=2.)
+    parser.add_argument('--settle', type=float, default=1.)
+    parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--worker-python', type=Path, default=kinesis_dir / '.venv/bin/python')
     parser.add_argument('--worker', type=Path, default=kinesis_dir / 'meta_ble_worker.py')
     parser.add_argument('--kinesis', type=Path, default=kinesis_dir / '.venv/bin/kinesis-linux')
@@ -153,7 +190,10 @@ def main():
         parser.error('Invalid Meta band Bluetooth address')
     if not 0 <= args.threshold <= 1:
         parser.error('threshold must be between 0 and 1')
-    for name in ('worker_python', 'worker', 'kinesis', 'model'):
+    if not .5 <= args.seconds <= 30 or not 0 <= args.settle <= 10:
+        parser.error('seconds must be .5–30 and settle 0–10')
+    args.output_dir = args.output_dir.expanduser().absolute()
+    for name in ('worker_python', 'worker', 'kinesis'):
         path = getattr(args, name).expanduser().absolute()
         if not path.exists():
             parser.error(f'{name} missing: {path}')

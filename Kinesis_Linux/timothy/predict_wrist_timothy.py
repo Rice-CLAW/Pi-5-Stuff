@@ -18,7 +18,7 @@ def main():
         for label, score, received in predictions(model, command, lambda: False):
             fresh = time.monotonic() - received < MAX_SAMPLE_AGE
             if motor is not None:
-                if fresh and score > .80 and label in ("wrist_extension", "wrist_flexion"):
+                if fresh and score > .5 and label in ("wrist_extension", "wrist_flexion"):
                     motor.update(label, received)
                 else:
                     motor.standby()

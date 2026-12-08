@@ -1,121 +1,121 @@
 #!/usr/bin/env python3
-"""Run in the Kinesis environment. Emit fresh predictions as JSON lines."""
+"""Phone-guided live Meta recording, training, then prediction in Kinesis's venv."""
 import argparse
-from contextlib import redirect_stdout
 import json
 from pathlib import Path
+import queue
 import signal
 import sys
 import threading
 import time
 
-import joblib
 import numpy as np
-from predict_wrist_live import RollingWindows, load_model
-from train_wrist_rf import BATCH_SIZE, CHANNELS, Stream
-from predict_wrist_live import MAX_SAMPLE_AGE
+from meta_calibration import Calibration
+from predict_wrist_live import RollingWindows, MAX_SAMPLE_AGE
+from train_wrist_rf import Stream
+from wrist_models import FEATURES, MODELS
 
 
 def emit(event, **values):
     print(json.dumps({'event': event, **values}, allow_nan=False), flush=True)
 
 
-def open_model(path):
-    if path.is_dir():
-        files = [path / name for name in ('wrist_rf.joblib', 'wrist_model.joblib') if (path / name).is_file()]
-        if len(files) != 1:
-            raise ValueError('Pass a run folder containing exactly one wrist model, or its joblib file.')
-        path = files[0]
-    artifact = joblib.load(path)
-    labels = set(artifact.get('labels', []))
-    if not labels:
-        labels = set(artifact['model'].classes_)
-    with redirect_stdout(sys.stderr):
-        if labels == {'rest_1', 'rest_2', 'wrist_extension', 'wrist_flexion'}:
-            from timothy_inference import load_model as load_timothy
-            model, _ = load_timothy(path)
-        else:
-            model, _ = load_model(path)
-    return model
+def receive_commands(commands):
+    for line in sys.stdin:
+        try:
+            command = json.loads(line)
+            if isinstance(command, dict):
+                commands.put(command, timeout=.1)
+        except (ValueError, queue.Full):
+            print('Ignoring invalid/full command input', file=sys.stderr)
 
 
 def run(args):
     stopped = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
-    model = open_model(args.model.expanduser())
-    windows = RollingWindows(model.wrist_features)
+    commands = queue.Queue(maxsize=32)
+    threading.Thread(target=receive_commands, args=(commands,), daemon=True).start()
+    calibration = Calibration(args)
+    windows = RollingWindows(args.features)
     command = [str(args.kinesis.resolve()), 'listen', '--address', args.address, '--raw-emg']
-    emit('waiting')
     last_sequence = None
     last_batch_at = 0.0
-    last_prediction_at = 0.0
-    stale_reported = True
-    with Stream(command) as stream:
-        while not stopped.is_set():
-            batch = stream.next_batch(time.monotonic() + .1)
-            now = time.monotonic()
-            if batch is None or not 0 <= now - batch.received_at < MAX_SAMPLE_AGE:
-                if now - last_prediction_at >= MAX_SAMPLE_AGE:
+    last_state_at = 0.0
+    last_preview_at = 0.0
+    previous_phase = 0
+    try:
+        with Stream(command) as stream:
+            while not stopped.is_set():
+                now = time.monotonic()
+                try:
+                    requested = commands.get_nowait()
+                except queue.Empty:
+                    requested = None
+                if requested:
+                    calibration.command(requested, now)
+                    emit(**calibration.state(now))
+                calibration.tick(now)
+                if calibration.phase != previous_phase:
                     windows.reset()
-                    if not stale_reported:
-                        emit('waiting')
-                        stale_reported = True
-                continue
-            samples = np.asarray(batch.samples)
-            if (samples.shape != (BATCH_SIZE, CHANNELS)
-                    or not np.issubdtype(samples.dtype, np.number)
-                    or not np.isfinite(samples).all()
-                    or np.any(samples < 0) or np.any(samples > 65535)):
-                windows.reset()
-                emit('waiting')
-                stale_reported = True
-                continue
-            # Start a new contiguous history after a long gap or a sequence reset.
-            if now - last_batch_at >= MAX_SAMPLE_AGE or (last_sequence is not None and batch.sequence < last_sequence):
-                windows.reset()
-                last_prediction_at = 0.0
-                emit('waiting')
-                stale_reported = True
-            if batch.sequence == last_sequence:
-                continue
-            last_sequence, last_batch_at = batch.sequence, batch.received_at
-            result = windows.push(batch.sequence, samples)
-            if result is None:
-                if now - last_prediction_at >= MAX_SAMPLE_AGE and not stale_reported:
-                    emit('waiting')
-                    stale_reported = True
-                continue
-            row, count = result
-            if row is None or not np.isfinite(row).all():
-                emit('waiting')
-                stale_reported = True
-                continue
-            started = time.monotonic()
-            scores = np.asarray(model.predict_proba(row.reshape(1, -1))[0], dtype=float)
-            if not np.isfinite(scores).all():
-                raise ValueError('Nonfinite classifier scores')
-            best = int(scores.argmax())
-            if time.monotonic() - batch.received_at >= MAX_SAMPLE_AGE:
-                emit('waiting')
-                stale_reported = True
-                continue
-            raw_window = np.concatenate([block for _, block in windows.batches], axis=0).astype(float)
-            centered = raw_window - raw_window.mean(axis=0)
-            rms = np.sqrt(np.mean(centered * centered, axis=0))
-            emit('prediction', label=str(model.classes_[best]), score=float(scores[best]),
-                 rms=rms.tolist(), batches=count, received_at=batch.received_at,
-                 inference_ms=(time.monotonic() - started) * 1000)
-            last_prediction_at = batch.received_at
-            stale_reported = False
+                    previous_phase = calibration.phase
+                    emit(**calibration.state(now))
+                if now - last_state_at >= .1:
+                    emit(**calibration.state(now))
+                    last_state_at = now
+                batch = stream.next_batch(time.monotonic() + .05)
+                now = time.monotonic()
+                if batch is None:
+                    if now - last_batch_at >= MAX_SAMPLE_AGE:
+                        windows.reset()
+                    continue
+                if not calibration.batch(batch, now):
+                    windows.reset()
+                    continue
+                if now - last_batch_at >= MAX_SAMPLE_AGE or (last_sequence is not None and batch.sequence < last_sequence):
+                    windows.reset()
+                if batch.sequence == last_sequence:
+                    continue
+                last_sequence, last_batch_at = batch.sequence, batch.received_at
+                result = windows.push(batch.sequence, np.asarray(batch.samples))
+                if windows.batches and now - last_preview_at >= .20:
+                    raw = np.concatenate([block for _, block in windows.batches]).astype(float)
+                    rms = np.sqrt(np.mean((raw - raw.mean(axis=0)) ** 2, axis=0))
+                    emit('preview', rms=rms.tolist(), received_at=batch.received_at)
+                    last_preview_at = now
+                if calibration.phase != 4 or result is None:
+                    continue
+                row, count = result
+                if row is None or not np.isfinite(row).all():
+                    continue
+                started = time.monotonic()
+                scores = np.asarray(calibration.model.predict_proba(row.reshape(1, -1))[0], dtype=float)
+                if not np.isfinite(scores).all():
+                    raise ValueError('Nonfinite model scores')
+                if time.monotonic() - batch.received_at >= MAX_SAMPLE_AGE:
+                    continue
+                best = int(scores.argmax())
+                emit('prediction', label=str(calibration.model.classes_[best]), score=float(scores[best]),
+                     batches=count, received_at=batch.received_at,
+                     inference_ms=(time.monotonic() - started) * 1000)
+    finally:
+        calibration.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--address', required=True)
-    parser.add_argument('--model', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path, default=Path.home() / 'wrist_emg_runs')
+    parser.add_argument('--classifier', choices=MODELS, default='rf')
+    parser.add_argument('--features', choices=FEATURES, default='base')
+    parser.add_argument('--seconds', type=float, default=2.)
+    parser.add_argument('--settle', type=float, default=1.)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--four-class', action='store_true')
     parser.add_argument('--kinesis', type=Path, default=Path(__file__).parent / '.venv/bin/kinesis-linux')
     args = parser.parse_args()
+    if not .5 <= args.seconds <= 30 or not 0 <= args.settle <= 10:
+        parser.error('seconds must be .5–30 and settle 0–10')
     if not args.kinesis.is_file():
         parser.error(f'Kinesis executable missing: {args.kinesis}')
     try:

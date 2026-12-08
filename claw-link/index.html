@@ -366,7 +366,7 @@ body{margin:0}
         <div class="heading"><h1>Device connected</h1></div>
         <p class="notice" data-el="serverStatus" role="status">Reading Pi status…</p>
         <div class="menu home-menu">
-          <button type="button" class="primary" data-nav="train"><svg class="icon" aria-hidden="true"><use href="#icon-training"/></svg>Live EMG &amp; predictions</button>
+          <button type="button" class="primary" data-nav="train"><svg class="icon" aria-hidden="true"><use href="#icon-training"/></svg>Calibration &amp; live EMG</button>
           <button type="button" class="secondary" data-nav="movements"><svg class="icon" aria-hidden="true"><use href="#icon-hand"/></svg>Hand &amp; wrist</button>
           <button type="button" data-nav="more"><svg class="icon" aria-hidden="true"><use href="#icon-more"/></svg>More</button>
         </div>
@@ -404,7 +404,7 @@ body{margin:0}
       </section>
 
       <section data-page="train" hidden>
-        <div class="heading"><h1>Live EMG &amp; predictions</h1><span class="secondary-status" data-el="trainProfile">Profile ready</span></div>
+        <div class="heading"><h1>Calibration &amp; live EMG</h1><span class="secondary-status" data-el="trainProfile">Profile ready</span></div>
         <div class="pane">
           <h2 data-el="trainTitle">Wrist calibration</h2>
           <div class="stack" data-el="trainSetup">
@@ -421,8 +421,8 @@ body{margin:0}
               </div>
               <p class="muted" data-el="directionHint">Select at least one direction.</p>
             </fieldset>
-            <label class="training-count">Tests per direction
-              <input type="number" data-el="trainCount" min="1" step="1" value="3" inputmode="numeric" required>
+            <label class="training-count">Trials per gesture
+              <input type="number" data-el="trainCount" min="3" max="10" step="1" value="3" inputmode="numeric" required>
             </label>
           </div>
           <p class="stepnum" data-el="trainStep" hidden></p>
@@ -450,7 +450,7 @@ body{margin:0}
 
       <section data-page="movements" hidden>
         <div class="heading"><h1>Hand &amp; wrist movements</h1></div>
-        <p class="notice">Motor commands and physical-stop feedback require a motor-control server. This server provides live Meta predictions and EMG previews.</p>
+        <p class="notice">Motor commands and physical-stop feedback require a motor-control server. This server provides live calibration, predictions and EMG previews.</p>
         <div class="stack movement-layout">
           <section class="movement-group" aria-labelledby="hand-heading">
             <h2 id="hand-heading">Hand</h2>
@@ -577,17 +577,20 @@ body{margin:0}
   }
   function decodeStatus(raw){
     const value = asView(raw);
-    if(value.byteLength !== 20 || value.getUint8(0) !== 2){
-      throw new Error('Run meta_bridge/server.py on the Pi. This page requires live prediction protocol v2.');
+    if(value.byteLength !== 20 || value.getUint8(0) !== 3){
+      throw new Error('Run the updated meta_bridge/server.py. Phone-guided training requires protocol v3.');
     }
+    const flags = value.getUint8(17);
     const status = {
       phase:value.getUint8(1), label:value.getUint8(2), score:value.getUint8(3),
-      channels:value.getUint8(4), accepted:value.getUint8(5) === 1,
-      sequence:value.getUint32(6,true), age:value.getUint16(10,true),
-      batches:value.getUint16(12,true), inferenceMs:value.getUint32(14,true) / 1000
+      completed:value.getUint8(4), total:value.getUint8(5),
+      boot:value.getUint32(6,true), ack:value.getUint32(10,true),
+      progress:value.getUint16(14,true), inferenceMs:value.getUint16(14,true) / 10,
+      error:value.getUint8(16), fresh:Boolean(flags & 1),
+      fourClass:Boolean(flags & 2), accepted:Boolean(flags & 4), batches:value.getUint8(18)
     };
-    if(status.phase > 2 || status.label > 5 || status.score > 100 || status.channels !== 8){
-      throw new Error('Invalid live prediction state.');
+    if(status.phase > 5 || status.label > 5 || status.score > 100 || status.completed > status.total){
+      throw new Error('Invalid live calibration state.');
     }
     return status;
   }
@@ -598,9 +601,13 @@ body{margin:0}
   }
   function statusText(){
     if(!piState) return 'Waiting for Pi status.';
-    if(Date.now() - lastStatusAt > 1500) return 'Phone link stale. Predictions paused.';
-    if(piState.phase === 2) return 'Meta stream error. Check the Pi terminal. Retrying connection…';
-    if(piState.phase === 0) return 'Waiting for fresh Meta EMG and a complete prediction window.';
+    if(Date.now() - lastStatusAt > 1500) return 'Phone link stale. Waiting for Pi.';
+    if(piState.phase === 0) return 'Ready to calibrate with live Meta EMG.';
+    if(piState.phase === 1) return 'Ready for ' + predictionLabels[piState.label];
+    if(piState.phase === 2) return 'Recording ' + predictionLabels[piState.label] + ' · ' + piState.progress + '%';
+    if(piState.phase === 3) return 'Calibration done. Training started. Please wait…';
+    if(piState.phase === 5) return 'Meta stream or training error. Check the Pi terminal.';
+    if(!piState.fresh || piState.label === 0) return 'Inference mode · Waiting for fresh EMG.';
     return predictionLabels[piState.label] + ' · Model score ' + piState.score + '%' +
       (piState.accepted ? ' · Accepted intent' : ' · Below score threshold');
   }
@@ -608,10 +615,10 @@ body{margin:0}
     if(token !== generation || !statusCharacteristic) return null;
     const status = decodeStatus(await statusCharacteristic.readValue());
     if(token !== generation) return null;
-    if(!piState || status.sequence < piState.sequence) clearTelemetry();
+    if(!piState || status.boot !== piState.boot || status.completed < piState.completed) clearTelemetry();
     piState = status;
     lastStatusAt = Date.now();
-    const active = status.phase === 1 && status.accepted;
+    const active = status.phase === 4 && status.accepted && status.fresh;
     state.wrist = active ? (status.label === 2 ? 'Flexed' : status.label === 3 ? 'Extended' : 'Neutral') : 'Unknown';
     render();
     return status;
@@ -638,7 +645,7 @@ body{margin:0}
       try{
         await enqueue(async () => {
           const status = await readStatus(token);
-          if(status?.phase === 1 && token === generation){
+          if(status && status.phase > 0 && status.phase < 5 && token === generation){
             const data = await telemetryCharacteristic.readValue();
             if(token === generation) receiveTelemetry(data);
           }
@@ -711,7 +718,7 @@ body{margin:0}
     }
   }
   function updateEmg(){
-    const visible = state.connected && piState?.phase === 1 && state.page === 'train';
+    const visible = state.connected && piState && piState.phase > 0 && piState.phase < 5 && state.page === 'train';
     for(let channel = 0; channel < previewFigures.length; channel++){
       const figure = previewFigures[channel];
       figure.hidden = !visible;
@@ -729,22 +736,96 @@ body{margin:0}
         ? 'RMS ' + samples[samples.length - 1].value + ' ADC counts · Auto scale' : 'Waiting for fresh Pi data';
     }
   }
+  async function sendCommand(opcode){
+    if(commandPending || !state.connected || !piState || Date.now() - lastStatusAt > 1500) return;
+    if(opcode === 1 && !el.trainCount.reportValidity()) return;
+    const token = generation;
+    const boot = piState.boot;
+    const bytes = new Uint8Array(12);
+    const value = new DataView(bytes.buffer);
+    let request;
+    do { request = crypto.getRandomValues(new Uint32Array(1))[0]; } while(request === 0);
+    value.setUint8(0,3);
+    value.setUint8(1,opcode);
+    value.setUint32(2,boot,true);
+    value.setUint32(6,request,true);
+    value.setUint8(10,opcode === 2 ? piState.label : 0);
+    value.setUint8(11,Number(el.trainCount.value));
+    commandPending = true;
+    commandError = '';
+    render();
+    try{
+      await enqueue(async () => {
+        // Retry exactly the same request ID. The worker remembers command receipts.
+        for(let attempt = 0; attempt < 2; attempt++){
+          if(token !== generation) return;
+          await commandCharacteristic.writeValueWithResponse(bytes);
+          for(let read = 0; read < 12; read++){
+            const status = await readStatus(token);
+            if(!status) return;
+            if(status.boot !== boot) throw new Error('Meta worker restarted. Start a new calibration.');
+            if(status.ack === request){
+              const messages = {1:'Invalid command.',2:'That action is unavailable in the current Pi mode.',
+                4:'Waiting for fresh Meta EMG. Check the band and retry this trial.',
+                5:'Too little usable EMG. Repeat this same trial.',6:'Model training failed. Check the Pi terminal.',
+                7:'Meta stream stopped. Check the Pi terminal.'};
+              if(status.error) throw new Error(messages[status.error] || 'Pi rejected the request.');
+              announce(opcode === 1 ? 'Calibration started on the Pi.' : opcode === 2 ? 'Pi started recording.' : 'Calibration canceled.');
+              return;
+            }
+            await new Promise(resolve => setTimeout(resolve,100));
+            if(token !== generation) return;
+          }
+        }
+        throw new Error('No Pi acknowledgment. Reconnect and check its current progress.');
+      });
+    }catch(error){
+      if(token === generation){ commandError = error.message; announce(commandError); }
+    }finally{
+      if(token === generation){ commandPending = false; render(); }
+    }
+  }
   function renderTraining(){
-    el.trainSetup.hidden = true;
+    const phase = piState?.phase ?? 0;
+    const freshLink = state.connected && piState && Date.now() - lastStatusAt < 1500;
+    const setup = [0,4,5].includes(phase);
+    el.trainSetup.hidden = !setup;
+    el.standardDirections.hidden = false;
+    el.advancedDirections.hidden = true;
+    el.directionHint.hidden = true;
     el.trainMode.hidden = true;
-    el.trainCancel.hidden = true;
-    el.trainAction.hidden = true;
-    el.trainAction.disabled = true;
-    el.trainStep.hidden = false;
-    el.trainProgress.hidden = true;
+    el.trainCount.disabled = !setup || commandPending;
+    set('standardDirections',piState?.fourClass
+      ? 'Rest 1 (arm up, relaxed), Rest 2 (arm at side), wrist extension, wrist flexion.'
+      : 'Rest, wrist extension, wrist flexion. Each trial records live Meta-band EMG.');
+    el.trainCancel.hidden = ![1,2].includes(phase);
+    el.trainCancel.disabled = !freshLink || commandPending;
+    el.trainAction.hidden = false;
+    el.trainAction.disabled = !freshLink || commandPending || [2,3].includes(phase) || (phase === 1 && !piState.fresh);
+    el.trainStep.hidden = !piState;
+    el.trainProgress.hidden = !piState?.total;
+    el.trainProgress.max = piState?.total || 1;
+    el.trainProgress.value = (piState?.completed || 0) + (phase === 2 ? piState.progress / 100 : 0);
     el.trainResult.hidden = false;
-    set('trainProfile','Saved model on Pi');
+    set('trainProfile',phase === 4 ? 'Model trained and saved on Pi' : 'Live Meta calibration');
     set('trainTitle',statusText());
-    set('trainStep',piState?.phase === 1
-      ? '250 ms EMG window · ' + piState.batches + '/32 batches · ' + piState.inferenceMs.toFixed(1) + ' ms model computation'
-      : 'Waiting for a usable EMG window.');
-    set('trainResult','Eight-channel live RMS previews · last 30 seconds. Hand drawing shows accepted predicted wrist intent. Actual motor position is unavailable. Calibration uses the existing Pi training scripts.');
-    el.trainingBlocked.hidden = true;
+    if(phase === 1 || phase === 2){
+      const repetitions = piState.total / (piState.fourClass ? 4 : 3);
+      const rep = piState.completed % repetitions + 1;
+      set('trainStep',predictionLabels[piState.label] + ' · Trial ' + rep + ' of ' + repetitions +
+        (rep === repetitions ? ' · Held out for testing' : ' · Training trial'));
+      set('trainAction',phase === 2 ? 'Recording…' : 'Record ' + predictionLabels[piState.label]);
+    }else{
+      set('trainStep',phase === 4
+        ? 'Training Finished. Now in inference mode · ' + piState.batches + '/32 batches · ' + piState.inferenceMs.toFixed(1) + ' ms prediction'
+        : (piState?.completed || 0) + ' of ' + (piState?.total || 0) + ' trials complete');
+      set('trainAction',phase === 3 ? 'Training on Pi…' : phase === 4 ? 'Calibrate again' : 'Start calibration');
+    }
+    set('trainResult','Hold the prompted gesture after pressing Record. The final trial of each gesture is reserved for testing. Training starts automatically after all trials finish. Graphs show live RMS amplitude in ADC counts.');
+    const messages = {4:'No fresh Meta EMG. Reconnect the band before recording.',5:'Not enough usable data. Repeat this trial.',6:'Training failed. See the Pi log.',7:'Meta stream stopped. See the Pi log.'};
+    const error = commandError || messages[piState?.error] || '';
+    el.trainingBlocked.hidden = !error;
+    set('trainingBlocked',error);
   }
   function render(){
     if(!state.connected || !piState || Date.now() - lastStatusAt > 1500) state.wrist = 'Unknown';
@@ -809,9 +890,9 @@ body{margin:0}
   }
   const actions = {
     connect(){ return connectLink(); },
-    train(){ announce('Load a saved model using the Pi bridge command.'); },
+    train(){ return sendCommand(piState?.phase === 1 ? 2 : 1); },
     trainingMode(){ state.advancedTraining = !state.advancedTraining; },
-    cancel(){ state.training = null; announce('Calibration canceled. Current profile retained.'); },
+    cancel(){ return sendCommand(3); },
     openHand(){
       state.finger = 'Hand open';
       state.thumb = 'Thumb out';
